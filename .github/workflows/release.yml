@@ -1,0 +1,76 @@
+name: release
+# A tag vX.Y.Z builds the add-on for every platform tsm installs it on, runs the tests there
+# (parity against the current tsm's xterm.js engine), and publishes one archive per platform:
+#   tsm-engine-ghostty-X.Y.Z-<os>-<arch>.tar.gz (zip on Windows) + .sha256
+# holding package.json, index.mjs and build/Release/ (the addon; ghostty-vt.dll on Windows).
+# tsm engine install ghostty downloads the one for its platform (tsm src/engines.mjs).
+on:
+  push: { tags: ["v*"] }
+  workflow_dispatch:
+permissions: { contents: write }
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-latest, tag: macos-arm64 }
+          - { os: macos-15-intel, tag: macos-x64 }
+          - { os: ubuntu-latest, tag: linux-x64, zig: x86_64-linux }
+          - { os: ubuntu-24.04-arm, tag: linux-arm64, zig: aarch64-linux }
+          - { os: windows-latest, tag: windows-x64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with: { node-version: 24 }
+      - name: Zig (Linux: libghostty-vt is built from source)
+        if: matrix.zig
+        shell: bash
+        run: |
+          # the Zig release libghostty-vt's build.zig.zon asks for; checksum from ziglang.org's index
+          V=0.17.1; F=zig-${{ matrix.zig }}-$V.tar.xz
+          curl -fsSLO https://ziglang.org/download/$V/$F
+          WANT=$(curl -fsSL https://ziglang.org/download/index.json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s)["'$V'"]["${{ matrix.zig }}"].shasum))')
+          echo "$WANT  $F" | sha256sum -c -
+          tar -xf $F && echo "ZIG=$PWD/zig-${{ matrix.zig }}-$V/zig" >> $GITHUB_ENV
+      - run: node scripts/vendor.mjs
+      - run: npx --yes node-gyp@10 rebuild
+      - uses: actions/checkout@v7
+        with: { repository: dev0psai/tsm, path: tsm }
+      - run: npm ci --ignore-scripts
+        working-directory: tsm
+      - run: npm test
+        env: { TSM_SRC: "${{ github.workspace }}/tsm", TSM_REQUIRE_PARITY: "1" }
+      - name: Package
+        shell: bash
+        run: |
+          V=$(node -p 'require("./package.json").version'); N=tsm-engine-ghostty-$V-${{ matrix.tag }}
+          mkdir -p pkg/build/Release
+          cp package.json index.mjs LICENSE README.md pkg/
+          cp build/Release/ghostty_vt.node pkg/build/Release/
+          if [ "${{ runner.os }}" = Windows ]; then
+            cp build/Release/ghostty-vt.dll pkg/build/Release/
+            (cd pkg && 7z a -tzip ../$N.zip . >/dev/null); A=$N.zip
+          else
+            tar -czf $N.tar.gz -C pkg .; A=$N.tar.gz
+          fi
+          if command -v sha256sum >/dev/null; then sha256sum $A | cut -d' ' -f1 > $A.sha256; else shasum -a 256 $A | cut -d' ' -f1 > $A.sha256; fi
+          echo "ASSET=$A" >> $GITHUB_ENV
+      - name: The packaged add-on loads in tsm's loader (unpacked into a throwaway engines dir)
+        shell: bash
+        run: |
+          E=$(mktemp -d) && mkdir -p $E/ghostty && tar -xf $ASSET -C $E/ghostty
+          cd tsm && TSM_ENGINES_DIR=$E node --input-type=module -e 'const m = await import("./src/vt.mjs"); await m.loadEngine("ghostty"); const s = m.engineStatus(); console.log(s); if (s.running !== "ghostty") process.exit(1);'
+      - uses: actions/upload-artifact@v6
+        with: { name: "${{ matrix.tag }}", path: "tsm-engine-ghostty-*" }
+  publish:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v6
+        with: { path: dist, merge-multiple: true }
+      - run: ls -la dist
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh release create "$GITHUB_REF_NAME" dist/* -R "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --notes "Prebuilt tsm-engine-ghostty for macOS (arm64, x64), Linux (x64, arm64) and Windows (x64). Install with tsm engine install ghostty."

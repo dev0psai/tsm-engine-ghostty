@@ -6,6 +6,13 @@
 
 import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
+// Windows: ghostty-vt.dll sits next to the addon in build/Release; Windows looks for a DLL in the
+// folder of the module that loads it only when that folder is on the search path, so add it.
+if (process.platform === "win32") {
+  const { dirname, join } = require("node:path");
+  const dir = join(dirname(require.resolve("./build/Release/ghostty_vt.node")));
+  process.env.PATH = `${dir};${process.env.PATH || ""}`;
+}
 const native = require("./build/Release/ghostty_vt.node");
 
 /** The engine API version tsm checks (tsm src/vt.mjs ENGINE_API). */

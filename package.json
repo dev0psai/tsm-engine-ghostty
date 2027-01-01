@@ -1,16 +1,20 @@
 {
   "name": "tsm-engine-ghostty",
-  "version": "0.0.1",
-  "private": true,
+  "version": "0.1.0",
   "description": "Optional terminal engine for tsm built on libghostty-vt",
   "type": "module",
   "main": "index.mjs",
   "license": "MIT",
-  "repository": { "type": "git", "url": "https://github.com/dev0psai/tsm-engine-ghostty" },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dev0psai/tsm-engine-ghostty"
+  },
   "scripts": {
     "vendor": "node scripts/vendor.mjs",
     "build": "node-gyp rebuild",
     "test": "node --test test/*.test.mjs"
   },
-  "engines": { "node": ">=22" }
+  "engines": {
+    "node": ">=22"
+  }
 }

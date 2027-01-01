@@ -15,7 +15,8 @@
       }],
       ["OS=='win'", {
         "include_dirs": ["vendor/include"],
-        "libraries": ["<(module_root_dir)/vendor/lib/ghostty-vt.lib"]
+        "libraries": ["<(module_root_dir)/vendor/lib/ghostty-vt.lib"],
+        "copies": [{ "destination": "<(PRODUCT_DIR)", "files": ["<(module_root_dir)/vendor/bin/ghostty-vt.dll"] }]
       }]
     ]
   }]
