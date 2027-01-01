@@ -12,7 +12,7 @@ test("exports tsm's engine API version 1 and createVT", () => {
 test("tsm's loader self-test: write, read back, resize, dispose", () => {
   const vt = createVT({ cols: 20, rows: 4, scrollback: 10 });
   vt.write("tsm \x1b[1mok\x1b[0m\r\n");
-  assert.match(vt.line(0).text(), /^tsm ok/);
+  assert.match(vt.line(0).text(), /^tsm ok/, "tsm's loader reads line(0): the first buffer row");
   vt.resize(30, 5);
   assert.equal(vt.cols, 30); assert.equal(vt.rows, 5);
   vt.dispose();
@@ -20,17 +20,18 @@ test("tsm's loader self-test: write, read back, resize, dispose", () => {
 
 test("text, cursor, wide characters, combining marks, wrapping to the next row", () => {
   const vt = createVT({ cols: 10, rows: 5 }); // 5 rows: the 5 lines below fit without scrolling
+  const L = (y) => vt.line(vt.baseTop + y);
   vt.write("abc");
   assert.deepEqual(vt.cursor, { x: 3, y: 0 });
   vt.write("\r\n日本\r\ne\u0301x\r\n0123456789AB");
-  assert.equal(vt.line(0).text(), "abc");
-  assert.equal(vt.line(1).text(), "日本", "a wide character once, not twice");
-  assert.equal(vt.line(2).text(), "e\u0301x", "combining mark kept with its base");
-  assert.equal(vt.line(3).text(), "0123456789");
-  assert.equal(vt.line(4).text(), "AB", "the 10-column row wrapped");
-  assert.equal(vt.line(5), undefined);
+  assert.equal(L(0).text(), "abc");
+  assert.equal(L(1).text(), "日本", "a wide character once, not twice");
+  assert.equal(L(2).text(), "e\u0301x", "combining mark kept with its base");
+  assert.equal(L(3).text(), "0123456789");
+  assert.equal(L(4).text(), "AB", "the 10-column row wrapped");
+  assert.equal(L(5), undefined);
   vt.write("\r\nnext");
-  assert.equal(vt.line(0).text(), "日本", "a full screen scrolls up");
+  assert.equal(L(0).text(), "日本", "a full screen scrolls up");
   vt.dispose();
 });
 
@@ -45,9 +46,7 @@ test("onParsed and the write callback run after a write", async () => {
 
 test("unfinished parts fail loudly instead of returning a wrong screen", () => {
   const vt = createVT({ cols: 10, rows: 2 });
-  assert.throws(() => vt.line(0).cells(), /not implemented yet/);
-  assert.throws(() => vt.modes, /not implemented yet/);
-  assert.throws(() => vt.onScrolledOff(() => { }), /not implemented yet/);
+  assert.throws(() => vt.onOsc(7, () => true), /not implemented yet/);
   vt.dispose();
 });
 

@@ -51,13 +51,19 @@ npm test            # parity tests against xterm.js
 
 | | |
 |---|---|
-| Node-API addon: create, write, resize, free | in progress |
-| screen text, cursor, modes, title, pty replies | to do |
-| cells with colours and attributes (tsm's renderer and history) | to do |
-| scrolled-off rows into tsm's compact history | to do |
+| Node-API addon: create, write, resize, free | done |
+| screen text, cursor, modes, title, pty replies | done, same as xterm.js (tests) |
+| cells with colours and attributes (tsm's renderer and history) | done, same as xterm.js except emoji width (see below) |
+| scrolled-off rows into tsm's compact history | done, same rows as xterm.js under stress; 71 MB/s vs 41 for xterm.js on a 50 MB burst |
 | OSC hooks tsm uses (7, 8, 133, 7577), kitty graphics | to do |
 | parity tests against xterm.js on tsm's cases | to do |
 | prebuilt releases: macOS (arm64, x64), Linux, Windows | to do |
+
+## Differences from xterm.js
+
+- **Emoji width**: libghostty-vt uses current Unicode widths (most emoji 2 columns), like
+  Ghostty, iTerm2, WezTerm and Windows Terminal; tsm's xterm.js (no unicode11 addon) uses
+  Unicode 6 widths (1 column). A test pins this.
 
 ## License
 

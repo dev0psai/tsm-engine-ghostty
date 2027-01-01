@@ -1,0 +1,165 @@
+// Parity with xterm.js (tsm's built-in engine): the same bytes through both, then compare
+// every screen row's text and cells. xterm.js comes from a tsm checkout (TSM_DIR_SRC) or an
+// installed tsm; the test is skipped without one.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { homedir } from "node:os";
+import { pathToFileURL } from "node:url";
+import { createVT } from "../index.mjs";
+
+const candidates = [process.env.TSM_SRC, join(homedir(), "git/tsm"), "/opt/homebrew/opt/tsm/libexec/lib/node_modules/tsm"].filter(Boolean);
+const tsmRoot = candidates.find((d) => existsSync(join(d, "src/vt-xterm.mjs")));
+const xterm = tsmRoot ? await import(pathToFileURL(join(tsmRoot, "src/vt-xterm.mjs")).href) : null;
+
+/** Both engines fed the same input; resolves when xterm (async parser) is done. */
+async function both(cols, rows, input) {
+  const g = createVT({ cols, rows, scrollback: 100 });
+  const x = xterm.createVT({ cols, rows, scrollback: 100 });
+  g.write(input);
+  await new Promise((r) => x.write(input, r));
+  return { g, x };
+}
+const cellKey = (c) => JSON.stringify([c.ch, c.w, c.fg, c.bg, c.attrs]);
+function diff(g, x, rows) {
+  const out = [];
+  // xterm's active-screen rows sit after its scrollback: baseTop is the first screen row.
+  for (let y = 0; y < rows; y++) {
+    const xl = x.line(x.baseTop + y), gl = g.line(g.baseTop + y);
+    if (xl.text() !== gl.text()) { out.push(`row ${y} text: xterm ${JSON.stringify(xl.text())} ghostty ${JSON.stringify(gl.text())}`); continue; }
+    const xc = xl.cells(), gc = gl.cells();
+    for (let i = 0; i < xc.length; i++) if (cellKey(xc[i]) !== cellKey(gc[i])) { out.push(`row ${y} col ${i}: xterm ${cellKey(xc[i])} ghostty ${cellKey(gc[i])}`); break; }
+  }
+  return out;
+}
+
+const CASES = {
+  "plain text and newlines": "hello\r\nworld\r\n",
+  "16 colours, bright, bold, dim, italic": "\x1b[31mred\x1b[0m \x1b[1;32mbold green\x1b[0m \x1b[2mdim\x1b[22m \x1b[3mital\x1b[23m \x1b[91mbright\x1b[0m",
+  "256 and 24-bit colours": "\x1b[38;5;200mp200\x1b[48;5;17m bg17\x1b[0m \x1b[38;2;10;20;30mrgb\x1b[48;2;200;100;50m bg\x1b[0m",
+  "inverse, invisible, strike, blink, underline": "\x1b[7minv\x1b[27m \x1b[8mhid\x1b[28m \x1b[9mstr\x1b[29m \x1b[5mbl\x1b[25m \x1b[4mul\x1b[24m",
+  "wide characters (CJK)": "日本語 ok\r\n漢字テスト\r\n",
+  "combining marks": "e\u0301 a\u0308 n\u0303\r\n",
+  "cursor moves and overwrite": "abcdef\x1b[3D\x1b[1mX\x1b[0m\x1b[10Cend",
+  "erase line with a background": "\x1b[44mfilled\x1b[K\x1b[0m\r\nnext",
+  "wrap at the right edge": "0123456789".repeat(5),
+  "scrolling past the screen": Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\r\n"),
+  "tabs": "a\tb\tc\r\n",
+  "clear screen and home": "junk\r\njunk\x1b[2J\x1b[Hclean",
+};
+
+// Known, deliberate difference: emoji width. xterm.js (no unicode11 addon) uses Unicode 6
+// widths and puts most emoji in 1 column; libghostty-vt uses current Unicode widths (2), as the
+// terminals tsm draws into do (Ghostty, iTerm2, WezTerm, Windows Terminal). The add-on keeps
+// libghostty's answer. This test pins the difference so a change on either side is noticed.
+test("emoji: 2 columns in libghostty-vt (current Unicode), 1 in xterm.js (Unicode 6)", { skip: !xterm && "no tsm checkout or install" }, async () => {
+  const { g, x } = await both(20, 2, "👍a");
+  assert.equal(g.line(g.baseTop).cells()[0].w, 2, "ghostty: wide");
+  assert.equal(g.line(g.baseTop).cells()[2].ch, "a", "the next char after the emoji's second column");
+  assert.equal(x.line(x.baseTop).cells()[0].w, 1, "xterm.js: narrow (if this fails, xterm changed and parity is back)");
+  g.dispose(); x.dispose();
+});
+
+// Modes tsm reads (bracketed paste, cursor/keypad keys, mouse, focus, alt screen,
+// synchronized output, cursor hidden): the same after the same sequences.
+const MODE_CASES = {
+  "bracketed paste on": "\x1b[?2004h",
+  "bracketed paste on then off": "\x1b[?2004h\x1b[?2004l",
+  "app cursor keys and keypad": "\x1b[?1h\x1b=",
+  "mouse any-event + SGR": "\x1b[?1003h\x1b[?1006h",
+  "mouse drag": "\x1b[?1002h",
+  "mouse normal": "\x1b[?1000h",
+  "focus events": "\x1b[?1004h",
+  "alternate screen": "\x1b[?1049h",
+  "alternate screen and back": "\x1b[?1049h\x1b[?1049l",
+  "synchronized output": "\x1b[?2026h",
+  "cursor hidden": "\x1b[?25l",
+};
+const KEYS = ["bracketedPaste", "appCursorKeys", "appKeypad", "mouse", "mouseSgr", "focusEvents", "altScreen", "synchronizedOutput", "cursorHidden"];
+for (const [name, input] of Object.entries(MODE_CASES)) {
+  test(`modes parity: ${name}`, { skip: !xterm && "no tsm checkout or install" }, async () => {
+    const { g, x } = await both(40, 8, input);
+    const pick = (m) => Object.fromEntries(KEYS.map((k) => [k, m[k]]));
+    const gm = pick(g.modes), xm = pick(x.modes);
+    g.dispose(); x.dispose();
+    assert.deepEqual(gm, xm);
+  });
+}
+
+test("title (OSC 0/2) reaches onTitle, like xterm", { skip: !xterm && "no tsm checkout or install" }, async () => {
+  const gt = [], xt = [];
+  const g = createVT({ cols: 20, rows: 2 }), x = xterm.createVT({ cols: 20, rows: 2 });
+  g.onTitle((s) => gt.push(s)); x.onTitle((s) => xt.push(s));
+  const input = "\x1b]2;first title\x07text\x1b]0;second\x1b\\";
+  g.write(input); await new Promise((r) => x.write(input, r));
+  g.dispose(); x.dispose();
+  assert.deepEqual(gt, ["first title", "second"]); assert.deepEqual(gt, xt);
+});
+
+test("replies to the program (cursor position report, device attributes) reach onReply", { skip: !xterm && "no tsm checkout or install" }, async () => {
+  const gr = [], xr = [];
+  const g = createVT({ cols: 20, rows: 4 }), x = xterm.createVT({ cols: 20, rows: 4 });
+  g.onReply((s) => gr.push(s)); x.onReply((s) => xr.push(s));
+  const input = "ab\r\ncd\x1b[6n";
+  g.write(input); await new Promise((r) => x.write(input, r));
+  g.dispose(); x.dispose();
+  assert.equal(gr.join(""), "\x1b[2;3R", "cursor position report");
+  assert.equal(gr.join(""), xr.join(""));
+  const da = []; const g2 = createVT({ cols: 20, rows: 2 }); g2.onReply((s) => da.push(s)); g2.write("\x1b[c"); g2.dispose();
+  assert.match(da.join(""), /^\x1b\[\?[\d;]+c$/, "primary device attributes answered");
+});
+
+// History: rows leaving the live scrollback go to tsm's compact History (src/history.mjs).
+// The same output through both engines must give the same history, row for row: text with
+// colours (SGR) and the wrap flags, in order. This is what tsm keeps when you scroll back.
+const hist = tsmRoot ? await import(pathToFileURL(join(tsmRoot, "src/history.mjs")).href) : null;
+test("history parity: rows scrolled off reach tsm's History in order, with colours and wraps", { skip: !hist && "no tsm checkout or install" }, async () => {
+  const run = async (engine) => {
+    const vt = engine.createVT({ cols: 30, rows: 5, scrollback: 20 });
+    const h = new hist.History(10000);
+    hist.attachHistory(vt, h);
+    let input = "";
+    for (let i = 0; i < 400; i++) input += (i % 7 === 0 ? `\x1b[3${i % 8}m` : "") + `row ${i} ` + (i % 11 === 0 ? "w".repeat(45) : "") + "\x1b[0m\r\n";
+    await new Promise((r) => vt.write(input, r));
+    const rows = []; for (let i = 0; i < h.length; i++) rows.push(h.row(i));
+    vt.dispose();
+    return rows;
+  };
+  const x = await run(xterm), g = await run({ createVT });
+  assert.ok(x.length > 300, `xterm moved ${x.length} rows into history`);
+  assert.equal(g.length, x.length, "same number of rows in history");
+  const bad = g.findIndex((r, i) => r.sgr !== x[i].sgr || r.wrapped !== x[i].wrapped);
+  assert.equal(bad, -1, bad < 0 ? "" : `row ${bad}: xterm ${JSON.stringify(x[bad])} ghostty ${JSON.stringify(g[bad])}`);
+});
+
+// The bulk history path (render state + page-aligned trimming) under stress: random styles,
+// wide characters, accents, long wrapped lines, several screen sizes and write sizes. Every
+// row must reach tsm's History exactly once, in order, identical to xterm's.
+test("history parity under stress: sizes, write chunks, styles, wide chars, wraps", { skip: !hist && "no tsm checkout or install" }, async () => {
+  let seed = 11; const rnd = (n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; };
+  const words = ["lorem", "日本語", "e\u0301", "ok", "\x1b[1mB\x1b[22m", "\x1b[38;5;200mp\x1b[39m", "\x1b[48;2;1;2;3mrgb\x1b[49m", "\x1b[4mu\x1b[24m", "x".repeat(70)];
+  let input = ""; for (let i = 0; i < 6000; i++) { input += `${i} `; const k = 1 + rnd(8); for (let j = 0; j < k; j++) input += words[rnd(words.length)] + " "; input += "\r\n"; }
+  for (const [cols, rows, sb, chunk] of [[40, 8, 30, 512], [80, 24, 200, 4096], [133, 41, 57, 1777], [200, 60, 500, 65536]]) {
+    const run = async (engine) => {
+      const vt = engine.createVT({ cols, rows, scrollback: sb });
+      const h = new hist.History(1e6); hist.attachHistory(vt, h);
+      for (let o = 0; o < input.length; o += chunk) await new Promise((r) => vt.write(input.slice(o, o + chunk), r));
+      const out = []; for (let i = 0; i < h.length; i++) out.push(h.row(i));
+      vt.dispose(); return out;
+    };
+    const x = await run(xterm), g = await run({ createVT });
+    assert.equal(g.length, x.length, `${cols}x${rows} sb ${sb} chunk ${chunk}: rows in history`);
+    const bad = g.findIndex((r, i) => r.sgr !== x[i].sgr || r.wrapped !== x[i].wrapped);
+    assert.equal(bad, -1, bad < 0 ? "" : `${cols}x${rows} sb ${sb} chunk ${chunk}, row ${bad}:\nxterm   ${JSON.stringify(x[bad])}\nghostty ${JSON.stringify(g[bad])}`);
+  }
+});
+
+for (const [name, input] of Object.entries(CASES)) {
+  test(`parity with xterm.js: ${name}`, { skip: !xterm && "no tsm checkout or install (set TSM_SRC)" }, async () => {
+    const { g, x } = await both(40, 8, input);
+    const d = diff(g, x, 8);
+    g.dispose(); x.dispose();
+    assert.deepEqual(d, [], d.join("\n"));
+  });
+}
