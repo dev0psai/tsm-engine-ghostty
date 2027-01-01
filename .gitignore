@@ -1,0 +1,8 @@
+node_modules/
+build/
+vendor/
+prebuilds/
+*.tgz
+*.tar.gz
+*.zip
+.DS_Store

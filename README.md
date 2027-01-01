@@ -1,0 +1,64 @@
+# tsm-engine-ghostty
+
+An **optional** terminal engine for [tsm](https://github.com/dev0psai/tsm), built on
+[libghostty-vt](https://lib.ghostty.org/vt/) (MIT), the terminal emulation core of Ghostty.
+
+tsm does not need this. It ships with xterm.js built in and runs fine without it. This add-on is
+for machines where agents print a lot of output fast: libghostty-vt parses a terminal stream
+far faster than xterm.js, so a big burst (a long log, a large file dumped to the terminal)
+goes through at the pty's speed instead of the emulator's.
+
+> **Status: early, not usable yet.** The repository holds the add-on skeleton and the build.
+> The engine passes tsm's loader checks but is not complete; see [Progress](#progress).
+> Until it is released, `tsm engine install ghostty` fails with a download error, and tsm
+> keeps running on xterm.js.
+
+## Use
+
+```sh
+tsm engine install ghostty        # the build for this OS/CPU, sha256-checked
+# then in ~/.config/tsm/config.json:  "engine": "ghostty"
+tsm restart                       # agents keep running
+tsm doctor                        # "✓ engine ghostty"
+```
+
+If the add-on is missing, broken or does not match tsm's engine API, tsm says why in
+`tsm doctor` and runs on xterm.js. Remove it with `tsm engine rm ghostty`.
+
+## How it fits
+
+tsm keeps each pane's screen in a terminal engine behind one interface (`src/vt.mjs` in tsm:
+write, resize, modes, rows and cells, OSC/CSI hooks, scrolled-off rows, serialize). An add-on
+is a folder in `~/.tsm/engines/<name>/` whose `package.json` `main` module exports
+`TSM_ENGINE_API = 1` and `createVT({ cols, rows, scrollback })`.
+
+This repository is that folder:
+
+- `index.mjs`: the engine, implementing tsm's interface in JavaScript on top of
+- `native/addon.c`: a small Node-API addon around libghostty-vt's C API
+- `scripts/vendor.mjs`: fetches the pinned libghostty-vt release (checked against its
+  published SHA256) into `vendor/`
+
+## Build
+
+```sh
+npm run vendor      # libghostty-vt 1.1.0 for this platform into vendor/
+npm run build       # the Node-API addon (node-gyp)
+npm test            # parity tests against xterm.js
+```
+
+## Progress
+
+| | |
+|---|---|
+| Node-API addon: create, write, resize, free | in progress |
+| screen text, cursor, modes, title, pty replies | to do |
+| cells with colours and attributes (tsm's renderer and history) | to do |
+| scrolled-off rows into tsm's compact history | to do |
+| OSC hooks tsm uses (7, 8, 133, 7577), kitty graphics | to do |
+| parity tests against xterm.js on tsm's cases | to do |
+| prebuilt releases: macOS (arm64, x64), Linux, Windows | to do |
+
+## License
+
+MIT. libghostty-vt is MIT licensed by its authors.

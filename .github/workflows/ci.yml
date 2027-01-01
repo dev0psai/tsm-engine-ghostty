@@ -1,0 +1,18 @@
+name: ci
+on:
+  push: { branches: [main] }
+  pull_request:
+permissions: { contents: read }
+jobs:
+  macos:
+    # libghostty-vt ships a prebuilt library for Apple platforms; Linux and Windows
+    # builds come with the release workflow.
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: node scripts/vendor.mjs
+      - run: npx --yes node-gyp@10 rebuild
+      - run: npm test
