@@ -60,8 +60,11 @@ jobs:
       - name: The packaged add-on loads in tsm's loader (unpacked into a throwaway engines dir)
         shell: bash
         run: |
-          E=$(mktemp -d) && mkdir -p $E/ghostty && tar -xf $ASSET -C $E/ghostty
-          cd tsm && TSM_ENGINES_DIR=$E node --input-type=module -e 'const m = await import("./src/vt.mjs"); await m.loadEngine("ghostty"); const s = m.engineStatus(); console.log(s); if (s.running !== "ghostty") process.exit(1);'
+          E="$PWD/engines-check" && mkdir -p "$E/ghostty"
+          # Windows: the system's bsdtar reads zip (as tsm engine install uses it); Git Bash's GNU tar does not.
+          if [ "${{ runner.os }}" = Windows ]; then TAR=/c/Windows/System32/tar.exe; E=$(cygpath -m "$E"); else TAR=tar; fi
+          "$TAR" -xf $ASSET -C "$E/ghostty"
+          cd tsm && TSM_ENGINES_DIR="$E" node --input-type=module -e 'const m = await import("./src/vt.mjs"); await m.loadEngine("ghostty"); const s = m.engineStatus(); console.log(s); if (s.running !== "ghostty") process.exit(1);'
       - uses: actions/upload-artifact@v7
         with: { name: "${{ matrix.tag }}", path: "tsm-engine-ghostty-*" }
   publish:
