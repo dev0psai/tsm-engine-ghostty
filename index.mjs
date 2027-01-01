@@ -21,6 +21,14 @@ export const TSM_ENGINE_API = 1;
 const colour = (v) => (v < 0 ? null : v >= 0x1000000 ? { rgb: v & 0xffffff } : { p: v });
 const none = { dispose() { } };
 
+const ASCII = Array.from({ length: 128 }, (_, i) => (i ? String.fromCharCode(i) : ""));
+/** Row y of the whole buffer: { text: [string per cell], meta: 4 numbers per cell, wrapped }. */
+function readRow(t, y, cols) {
+  const meta = new Int32Array(cols * 5), clusters = [], wrapped = t.rowFill(y, meta, clusters);
+  const text = new Array(cols);
+  for (let x = 0, o = cols * 4; x < cols; x++) { const c = meta[o + x]; text[x] = c < 0 ? clusters[x] : c < 128 ? ASCII[c] : String.fromCodePoint(c); }
+  return { text, meta, wrapped };
+}
 const CODES = [1, 2, 3, 4, 5, 7, 8, 9]; // attribute bits 0..7 (tsm's A) as SGR codes
 const sgrColour = (v, ext, base, bright) => v < 0 ? "" : v >= 0x1000000 ? `;${ext};2;${(v >> 16) & 255};${(v >> 8) & 255};${v & 255}`
   : v < 8 ? `;${base + v}` : v < 16 ? `;${bright + v - 8}` : `;${ext};5;${v}`;
@@ -31,7 +39,7 @@ const sgrColour = (v, ext, base, bright) => v < 0 ? "" : v >= 0x1000000 ? `;${ex
  * printed cells make the replaying terminal wrap.
  */
 function rowOut(t, y, continues) {
-  const { text, meta } = t.rowCells(y, true), cols = text.length;
+  const cols = t.info().cols, { text, meta } = readRow(t, y, cols);
   let s = "", prev = "", x = 0;
   while (x < cols) {
     const w = meta[x * 4], fg = meta[x * 4 + 1], bg = meta[x * 4 + 2], attrs = meta[x * 4 + 3];
@@ -75,6 +83,8 @@ export function createVT({ cols = 80, rows = 24, scrollback = 200 } = {}) {
   const parsed = new Set(), titles = new Set(), replies = new Set(), offs = new Set();
   const oscs = new Map(), csis = [], apcs = new Set();
   let hookCursor = null; // the cursor where the sequence being handled arrived (pictures go there)
+  // Size and cursor, read once after each write or resize: the window asks for them per row.
+  let inf = null; const size = () => (inf ??= t.info());
   const cellsOf = (r) => {
     const { text, meta } = r, out = new Array(text.length);
     for (let x = 0; x < text.length; x++) {
@@ -85,7 +95,7 @@ export function createVT({ cols = 80, rows = 24, scrollback = 200 } = {}) {
   };
   /** Row y of the whole buffer (scrollback first, then the screen), as tsm reads rows. */
   const rowView = (y) => {
-    let r = null; const get = () => (r ??= t.rowCells(y, true));
+    let r = null; const get = () => (r ??= readRow(t, y, size().cols));
     return {
       text: (trimRight = true) => { const s = get().text.map((c, i) => (get().meta[i * 4] === 0 ? "" : c || " ")).join(""); return trimRight ? s.replace(/\s+$/, "") : s; },
       cells: () => cellsOf(get()),
@@ -162,10 +172,11 @@ export function createVT({ cols = 80, rows = 24, scrollback = 200 } = {}) {
   };
   const vt = {
     engine: "ghostty",
-    get cols() { return t.info().cols; },
-    get rows() { return t.info().rows; },
+    get cols() { return size().cols; },
+    get rows() { return size().rows; },
     // libghostty-vt parses synchronously: the callback (and onParsed) run right after.
     write(data, cb) {
+      inf = null;
       t.write(typeof data === "string" ? data : Buffer.from(data));
       // Replies (DSR, DA…) and title changes collected during the write, delivered after it.
       const d = t.drain();
@@ -176,17 +187,17 @@ export function createVT({ cols = 80, rows = 24, scrollback = 200 } = {}) {
       for (const fn of parsed) { try { fn(); } catch { } }
       if (cb) queueMicrotask(cb);
     },
-    resize(c, r) { t.resize(c, r); spill(); },
+    resize(c, r) { inf = null; t.resize(c, r); spill(); },
     dispose() { if (t) { t.free(); t = null; } },
     setScrollback(n) { limit = Math.max(0, n | 0); spill(); },
     get scrollback() { return limit; },
-    get cursor() { if (hookCursor) return hookCursor; const i = t.info(); return { x: i.cursorX, y: i.cursorY }; },
+    get cursor() { if (hookCursor) return hookCursor; const i = size(); return { x: i.cursorX, y: i.cursorY }; },
     // Buffer rows as tsm sees them: the live scrollback, then the screen. libghostty frees old
     // rows only a whole page at a time, so rows already handed to tsm's History can still be in
     // its buffer (`handed` of them, at the front). They are hidden here: tsm row y is libghostty
     // row y + handed. Without this, capture --all listed those rows twice (3386 rows for 3000).
     /** Buffer rows: scrollback, then the screen. Row baseTop is the screen's top. */
-    get length() { return t.scrollbackRows() - handed + t.info().rows; },
+    get length() { return t.scrollbackRows() - handed + size().rows; },
     get baseTop() { return t.scrollbackRows() - handed; },
     /** First buffer row shown: baseTop when following the output, less when scrolled back. */
     get viewTop() { return Math.max(0, t.viewTop() - handed); },

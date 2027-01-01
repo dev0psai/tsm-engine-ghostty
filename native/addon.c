@@ -280,57 +280,54 @@ static uint32_t attrs_of(GhosttyStyleFlags f) {
 // first, then the screen): tsm reads scrollback rows too (history, scrolling back).
 // meta per column: width (0 = second half of a wide char, 1, 2), fg, bg, attrs. One call per
 // row: crossing from JS to C per cell would cost more than the parsing.
-static napi_value m_row_cells(napi_env env, napi_callback_info info) {
-  size_t argc = 2; napi_value argv[2];
+// rowFill(y, Int32Array(cols * 5), clusters[]) -> wrapped. Fills, for whole-buffer row y, four
+// numbers a cell (width, fg, bg, attributes), then one code point a cell (0 = empty). A cell with
+// more than one code point gets -1 there and its text in clusters[x]. One call and no string per
+// cell: the window reads every visible row this way while it draws.
+static napi_value m_row_fill(napi_env env, napi_callback_info info) {
+  size_t argc = 3; napi_value argv[3];
   Term *x = this_term(env, info, &argc, argv); if (!x) return NULL;
   uint32_t y = arg_u32(env, argv[0], 0);
-  bool screen = false; if (argc > 1) napi_get_value_bool(env, argv[1], &screen);
-  GhosttyPointTag tag = screen ? GHOSTTY_POINT_TAG_SCREEN : GHOSTTY_POINT_TAG_ACTIVE;
-  bool wrapped = false;
-  uint16_t cols = 0; ghostty_terminal_get(x->t, GHOSTTY_TERMINAL_DATA_COLS, &cols);
-  napi_value texts, ab, meta, out;
-  napi_create_array_with_length(env, cols, &texts);
-  int32_t *m = NULL;
-  napi_create_arraybuffer(env, (size_t)cols * 4 * sizeof(int32_t), (void **)&m, &ab);
-  napi_create_typedarray(env, napi_int32_array, (size_t)cols * 4, ab, 0, &meta);
-  uint32_t cps[16]; char u8[16 * 4 + 1];
-  for (uint16_t cx = 0; cx < cols; cx++) {
+  int32_t *m = NULL; size_t mlen = 0; napi_typedarray_type ty;
+  if (argc < 3 || napi_get_typedarray_info(env, argv[1], &ty, &mlen, (void **)&m, NULL, NULL) != napi_ok || ty != napi_int32_array) { napi_throw_error(env, NULL, "rowFill(y, Int32Array, array)"); return NULL; }
+  size_t cols = mlen / 5; int32_t *cp = m + cols * 4;
+  bool wrapped = false; uint32_t cps[16]; char u8[16 * 4];
+  for (size_t cx = 0; cx < cols; cx++) {
     int32_t *c = m + cx * 4;
-    c[0] = 1; c[1] = -1; c[2] = -1; c[3] = 0;
-    GhosttyPoint pt = { .tag = tag, .value = { .coordinate = { .x = cx, .y = y } } };
+    c[0] = 1; c[1] = -1; c[2] = -1; c[3] = 0; cp[cx] = 0;
+    GhosttyPoint pt = { .tag = GHOSTTY_POINT_TAG_SCREEN, .value = { .coordinate = { .x = (uint16_t)cx, .y = y } } };
     GhosttyGridRef ref; GhosttyCell cell;
-    napi_value sv; size_t n = 0;
-    if (ghostty_terminal_grid_ref(x->t, pt, &ref) == GHOSTTY_SUCCESS && ghostty_grid_ref_cell(&ref, &cell) == GHOSTTY_SUCCESS) {
-      if (cx == 0) { GhosttyRow row; if (ghostty_grid_ref_row(&ref, &row) == GHOSTTY_SUCCESS) ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP_CONTINUATION, &wrapped); }
-      GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW; ghostty_cell_get(cell, GHOSTTY_CELL_DATA_WIDE, &wide);
-      c[0] = wide == GHOSTTY_CELL_WIDE_WIDE ? 2 : (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == GHOSTTY_CELL_WIDE_SPACER_HEAD) ? 0 : 1;
+    if (ghostty_terminal_grid_ref(x->t, pt, &ref) != GHOSTTY_SUCCESS || ghostty_grid_ref_cell(&ref, &cell) != GHOSTTY_SUCCESS) continue;
+    if (cx == 0) { GhosttyRow row; if (ghostty_grid_ref_row(&ref, &row) == GHOSTTY_SUCCESS) ghostty_row_get(row, GHOSTTY_ROW_DATA_WRAP_CONTINUATION, &wrapped); }
+    GhosttyCellWide wide = GHOSTTY_CELL_WIDE_NARROW; ghostty_cell_get(cell, GHOSTTY_CELL_DATA_WIDE, &wide);
+    c[0] = wide == GHOSTTY_CELL_WIDE_WIDE ? 2 : (wide == GHOSTTY_CELL_WIDE_SPACER_TAIL || wide == GHOSTTY_CELL_WIDE_SPACER_HEAD) ? 0 : 1;
+    bool styled = false; ghostty_cell_get(cell, GHOSTTY_CELL_DATA_HAS_STYLING, &styled);
+    if (styled) {
       GhosttyStyle st; memset(&st, 0, sizeof st);
       if (ghostty_grid_ref_style(&ref, &st) == GHOSTTY_SUCCESS) { c[1] = colour_of(&st.fg_color); c[2] = colour_of(&st.bg_color); c[3] = (int32_t)attrs_of(st.flags); }
-      // A cell with no text but a background (erase with a colour set) keeps that colour here.
-      GhosttyCellContentTag tag = GHOSTTY_CELL_CONTENT_CODEPOINT; ghostty_cell_get(cell, GHOSTTY_CELL_DATA_CONTENT_TAG, &tag);
-      if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE) { GhosttyColorPaletteIndex pi = 0; ghostty_cell_get(cell, GHOSTTY_CELL_DATA_COLOR_PALETTE, &pi); c[2] = pi; }
-      else if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB) { GhosttyColorRgb rgb = { 0 }; ghostty_cell_get(cell, GHOSTTY_CELL_DATA_COLOR_RGB, &rgb); c[2] = 0x1000000 | (rgb.r << 16) | (rgb.g << 8) | rgb.b; }
-      if (c[0] != 0) {
-        size_t k = 0;
-        if (ghostty_grid_ref_graphemes(&ref, cps, 16, &k) == GHOSTTY_SUCCESS) {
-          for (size_t i = 0; i < k; i++) {
-            uint32_t cp = cps[i]; if (!cp) continue;
-            if (cp < 0x80) u8[n++] = (char)cp;
-            else if (cp < 0x800) { u8[n++] = 0xC0 | (cp >> 6); u8[n++] = 0x80 | (cp & 0x3F); }
-            else if (cp < 0x10000) { u8[n++] = 0xE0 | (cp >> 12); u8[n++] = 0x80 | ((cp >> 6) & 0x3F); u8[n++] = 0x80 | (cp & 0x3F); }
-            else { u8[n++] = 0xF0 | (cp >> 18); u8[n++] = 0x80 | ((cp >> 12) & 0x3F); u8[n++] = 0x80 | ((cp >> 6) & 0x3F); u8[n++] = 0x80 | (cp & 0x3F); }
-          }
-        }
-      }
     }
-    napi_create_string_utf8(env, u8, n, &sv);
-    napi_set_element(env, texts, cx, sv);
+    // A cell with no text but a background (erase with a colour set) keeps that colour here.
+    GhosttyCellContentTag tag = GHOSTTY_CELL_CONTENT_CODEPOINT; ghostty_cell_get(cell, GHOSTTY_CELL_DATA_CONTENT_TAG, &tag);
+    if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_PALETTE) { GhosttyColorPaletteIndex pi = 0; ghostty_cell_get(cell, GHOSTTY_CELL_DATA_COLOR_PALETTE, &pi); c[2] = pi; }
+    else if (tag == GHOSTTY_CELL_CONTENT_BG_COLOR_RGB) { GhosttyColorRgb rgb = { 0 }; ghostty_cell_get(cell, GHOSTTY_CELL_DATA_COLOR_RGB, &rgb); c[2] = 0x1000000 | (rgb.r << 16) | (rgb.g << 8) | rgb.b; }
+    if (c[0] == 0) continue;
+    bool has = false; ghostty_cell_get(cell, GHOSTTY_CELL_DATA_HAS_TEXT, &has);
+    if (!has) continue;
+    size_t k = 0;
+    if (ghostty_grid_ref_graphemes(&ref, cps, 16, &k) != GHOSTTY_SUCCESS || !k) continue;
+    if (k == 1) { cp[cx] = (int32_t)cps[0]; continue; }
+    size_t n = 0;
+    for (size_t i = 0; i < k; i++) {
+      uint32_t v = cps[i]; if (!v) continue;
+      if (v < 0x80) u8[n++] = (char)v;
+      else if (v < 0x800) { u8[n++] = 0xC0 | (v >> 6); u8[n++] = 0x80 | (v & 0x3F); }
+      else if (v < 0x10000) { u8[n++] = 0xE0 | (v >> 12); u8[n++] = 0x80 | ((v >> 6) & 0x3F); u8[n++] = 0x80 | (v & 0x3F); }
+      else { u8[n++] = 0xF0 | (v >> 18); u8[n++] = 0x80 | ((v >> 12) & 0x3F); u8[n++] = 0x80 | ((v >> 6) & 0x3F); u8[n++] = 0x80 | (v & 0x3F); }
+    }
+    napi_value sv; napi_create_string_utf8(env, u8, n, &sv); napi_set_element(env, argv[2], (uint32_t)cx, sv);
+    cp[cx] = -1;
   }
-  napi_create_object(env, &out);
-  napi_set_named_property(env, out, "text", texts);
-  napi_set_named_property(env, out, "meta", meta);
-  napi_value wv; napi_get_boolean(env, wrapped, &wv); napi_set_named_property(env, out, "wrapped", wv);
-  return out;
+  napi_value v; napi_get_boolean(env, wrapped, &v); return v;
 }
 
 // scrollbackRows() -> rows above the screen (the oldest is row 0 of the whole buffer).
@@ -842,7 +839,7 @@ static napi_value wrap_terminal(napi_env env, Term *x) {
     { "free", NULL, m_free, NULL, NULL, NULL, napi_default, NULL },
     { "info", NULL, m_info, NULL, NULL, NULL, napi_default, NULL },
     { "rowText", NULL, m_row_text, NULL, NULL, NULL, napi_default, NULL },
-    { "rowCells", NULL, m_row_cells, NULL, NULL, NULL, napi_default, NULL },
+    { "rowFill", NULL, m_row_fill, NULL, NULL, NULL, napi_default, NULL },
     { "drain", NULL, m_drain, NULL, NULL, NULL, napi_default, NULL },
     { "scrollbackRows", NULL, m_sb_rows, NULL, NULL, NULL, napi_default, NULL },
     { "trimHanded", NULL, m_trim_handed, NULL, NULL, NULL, napi_default, NULL },
