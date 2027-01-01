@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: actions/setup-node@v7
         with: { node-version: 24 }
-      - name: Zig (Linux: libghostty-vt is built from source)
+      - name: Zig, for building libghostty-vt from source on Linux
         if: matrix.zig
         shell: bash
         run: |
@@ -62,14 +62,14 @@ jobs:
         run: |
           E=$(mktemp -d) && mkdir -p $E/ghostty && tar -xf $ASSET -C $E/ghostty
           cd tsm && TSM_ENGINES_DIR=$E node --input-type=module -e 'const m = await import("./src/vt.mjs"); await m.loadEngine("ghostty"); const s = m.engineStatus(); console.log(s); if (s.running !== "ghostty") process.exit(1);'
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@v7
         with: { name: "${{ matrix.tag }}", path: "tsm-engine-ghostty-*" }
   publish:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v6
+      - uses: actions/download-artifact@v8
         with: { path: dist, merge-multiple: true }
       - run: ls -la dist
       - env: { GH_TOKEN: "${{ github.token }}" }
