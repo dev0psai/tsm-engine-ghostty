@@ -35,7 +35,7 @@ jobs:
           echo "$WANT  $F" | sha256sum -c -
           tar -xf $F && echo "ZIG=$PWD/zig-${{ matrix.zig }}-$V/zig" >> $GITHUB_ENV
       - run: node scripts/vendor.mjs
-      - run: npx --yes node-gyp@10 rebuild
+      - run: npx --yes node-gyp@13.2.0 rebuild
       - uses: actions/checkout@v7
         with: { repository: dev0psai/tsm, path: tsm }
       - run: npm ci --ignore-scripts

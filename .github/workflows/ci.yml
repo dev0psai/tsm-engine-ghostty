@@ -14,7 +14,7 @@ jobs:
         with:
           node-version: 24
       - run: node scripts/vendor.mjs
-      - run: npx --yes node-gyp@10 rebuild
+      - run: npx --yes node-gyp@13.2.0 rebuild
       # tsm (public) for the parity tests: its xterm.js engine and History are the reference.
       - uses: actions/checkout@v7
         with: { repository: dev0psai/tsm, path: tsm }
