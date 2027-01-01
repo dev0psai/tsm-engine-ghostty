@@ -44,9 +44,15 @@ test("onParsed and the write callback run after a write", async () => {
   vt.dispose();
 });
 
-test("unfinished parts fail loudly instead of returning a wrong screen", () => {
+test("every part of tsm's engine interface is there (nothing throws 'not implemented')", () => {
   const vt = createVT({ cols: 10, rows: 2 });
-  assert.throws(() => vt.onOsc(7, () => true), /not implemented yet/);
+  for (const k of ["write", "resize", "dispose", "setScrollback", "onParsed", "onTitle", "onReply", "onOsc", "onApc", "onCsi", "onScrolledOff", "line", "pin", "scroll", "scrollTop", "scrollBottom", "serialize", "linkAt"])
+    assert.equal(typeof vt[k], "function", k);
+  vt.onOsc(7, () => true).dispose(); vt.onApc(() => { }).dispose(); vt.onCsi({ final: "t" }, () => false).dispose();
+  vt.scroll(-1); vt.scrollTop(); vt.scrollBottom();
+  assert.equal(typeof vt.serialize(), "string");
+  assert.equal(vt.linkAt(0, 0), null);
+  const p = vt.pin(0); assert.equal(p.row, 0); p.dispose();
   vt.dispose();
 });
 

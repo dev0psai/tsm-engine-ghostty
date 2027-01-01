@@ -8,10 +8,9 @@ for machines where agents print a lot of output fast: libghostty-vt parses a ter
 far faster than xterm.js, so a big burst (a long log, a large file dumped to the terminal)
 goes through at the pty's speed instead of the emulator's.
 
-> **Status: early, not usable yet.** The repository holds the add-on skeleton and the build.
-> The engine passes tsm's loader checks but is not complete; see [Progress](#progress).
-> Until it is released, `tsm engine install ghostty` fails with a download error, and tsm
-> keeps running on xterm.js.
+> **Status: complete, not released yet.** The whole engine interface is implemented and tsm's own
+> test suite runs on it. Until the first release, `tsm engine install ghostty` fails with a
+> download error, and tsm keeps running on xterm.js.
 
 ## Use
 
@@ -55,8 +54,8 @@ npm test            # parity tests against xterm.js
 | screen text, cursor, modes, title, pty replies | done, same as xterm.js (tests) |
 | cells with colours and attributes (tsm's renderer and history) | done, same as xterm.js except emoji width (see below) |
 | scrolled-off rows into tsm's compact history | done, same rows as xterm.js under stress; 71 MB/s vs 41 for xterm.js on a 50 MB burst |
-| OSC hooks tsm uses (7, 8, 133, 7577), kitty graphics | to do |
-| parity tests against xterm.js on tsm's cases | to do |
+| OSC, CSI and APC hooks (agent status, resume, folder, progress, kitty keyboard, kitty graphics) | done, same data, order and cursor as xterm.js (tests) |
+| serialize, scrolling back, links (OSC 8), pins for pictures | done, same as xterm.js (tests) |
 | prebuilt releases: macOS (arm64, x64), Linux, Windows | to do |
 
 ## Differences from xterm.js
@@ -64,6 +63,9 @@ npm test            # parity tests against xterm.js
 - **Emoji width**: libghostty-vt uses current Unicode widths (most emoji 2 columns), like
   Ghostty, iTerm2, WezTerm and Windows Terminal; tsm's xterm.js (no unicode11 addon) uses
   Unicode 6 widths (1 column). A test pins this.
+
+- **Hooks run after the write** that carried them, not in the middle of it (xterm.js). The cursor
+  they see is the one at the sequence, so pictures land in the same cell.
 
 ## License
 

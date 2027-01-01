@@ -165,3 +165,117 @@ for (const [name, input] of Object.entries(CASES)) {
     assert.deepEqual(d, [], d.join("\n"));
   });
 }
+
+// ---- the parts tsm's server and window use beyond the screen itself ----
+const skipX = !xterm && "no tsm checkout or install";
+
+// tsm's server registers these hooks for every pane (src/server.mjs): OSC 7, 9, 7501, 7577,
+// 7578, APC (kitty graphics), CSI u (kitty keyboard) and CSI t (pixel sizes). Both engines
+// must call them with the same data, in the same order, with the cursor at the sequence.
+function hookLog(vt, out) {
+  for (const code of [7, 9, 7501, 7577, 7578]) vt.onOsc(code, (d) => { out.push(["osc" + code, d, vt.cursor.x]); return code !== 9 && code !== 7; });
+  vt.onApc((d) => out.push(["apc", d, vt.cursor.x]));
+}
+test("OSC and APC hooks: same data, order and cursor as xterm", { skip: skipX }, async () => {
+  const input = "ab\x1b]7577;hello\x07cd\x1b]7578;k;QUJD\x07\x1b]7;file://host/tmp/x\x07e\x1b]9;4;1;50\x07f\x1b_Gf=100;AAAA\x1b\\gh";
+  const gl = [], xl = [];
+  const g = createVT({ cols: 40, rows: 4 }), x = xterm.createVT({ cols: 40, rows: 4 });
+  hookLog(g, gl); hookLog(x, xl);
+  g.write(input); await new Promise((r) => x.write(input, r));
+  assert.deepEqual(gl, xl);
+  assert.equal(g.line(g.baseTop).text(), x.line(x.baseTop).text(), "the text around the sequences");
+  g.dispose(); x.dispose();
+});
+test("OSC 7501 (agent status) reaches the hook with state and message, like xterm", { skip: skipX }, async () => {
+  const msg = Buffer.from("needs approval: rm -rf build").toString("base64");
+  const input = `\x1b]7501;state=blocked:kind=permission:app=ta:msg=${msg}\x07`;
+  const gl = [], xl = [];
+  const g = createVT({ cols: 40, rows: 4 }), x = xterm.createVT({ cols: 40, rows: 4 });
+  g.onOsc(7501, (d) => { gl.push(d); return true; }); x.onOsc(7501, (d) => { xl.push(d); return true; });
+  g.write(input); await new Promise((r) => x.write(input, r));
+  // The field order may differ (libghostty parses it and the add-on writes it back): compare as sets.
+  const fields = (s) => Object.fromEntries(s.split(":").map((kv) => kv.split(/=(.*)/s).slice(0, 2)));
+  assert.equal(gl.length, 1); assert.deepEqual(fields(gl[0]), fields(xl[0]));
+  g.dispose(); x.dispose();
+});
+test("kitty keyboard: a push reaches tsm's CSI u hook; the query is answered once", { skip: skipX }, async () => {
+  const g = createVT({ cols: 20, rows: 2 });
+  const flags = [], replies = [];
+  g.onCsi({ prefix: "=", final: "u" }, (ps) => { flags.push(ps[0]); return true; });
+  g.onReply((s) => replies.push(s));
+  g.write("\x1b[>1u"); g.write("\x1b[?u"); g.write("\x1b[<u");
+  assert.deepEqual(flags, [1, 0], "flags 1 after the push, 0 after the pop");
+  assert.equal(replies.join(""), "\x1b[?1u", "one answer, from the pushed flags");
+  g.dispose();
+});
+test("CSI 16 t and 14 t go to tsm's hook (it knows the window's cell size), not answered twice", { skip: skipX }, async () => {
+  const g = createVT({ cols: 20, rows: 4 });
+  const ops = [], replies = [];
+  g.onCsi({ final: "t" }, (ps) => { ops.push(ps[0]); return true; });
+  g.onReply((s) => replies.push(s));
+  g.write("\x1b[16t\x1b[14t");
+  assert.deepEqual(ops, [16, 14]); assert.equal(replies.join(""), "", "the engine's own answer is dropped");
+  g.dispose();
+});
+
+// serialize: what tsm replays into a window or a new server. Replaying it must rebuild the
+// same screen and scrollback as replaying xterm's serialize.
+const SER_CASES = {
+  "lines and scrollback": Array.from({ length: 30 }, (_, i) => `line ${i}`).join("\r\n"),
+  "colours and attributes": "\x1b[1;31mred\x1b[0m \x1b[4;38;2;1;2;3mrgb\x1b[0m\r\n\x1b[44mbg\x1b[K\x1b[0m\r\nend",
+  "wrapped long line": "0123456789".repeat(14),
+  "wide characters": "日本語 ok\r\n漢字",
+  "alternate screen over scrollback": Array.from({ length: 12 }, (_, i) => `n${i}`).join("\r\n") + "\x1b[?1049h\x1b[2;3HALT",
+  "cursor mid-screen": "a\r\nb\r\nc\x1b[2;5H",
+};
+const screenOf = (v) => { const o = []; for (let y = 0; y < v.length; y++) o.push(v.line(y).text()); return o.join("\n").replace(/\n+$/, ""); };
+for (const [name, input] of Object.entries(SER_CASES)) {
+  test(`serialize parity: ${name}`, { skip: skipX }, async () => {
+    const { g, x } = await both(40, 8, input);
+    const rg = xterm.createVT({ cols: 40, rows: 8, scrollback: 100 }), rx = xterm.createVT({ cols: 40, rows: 8, scrollback: 100 });
+    await new Promise((r) => rg.write(g.serialize({ scrollback: 100 }), r));
+    await new Promise((r) => rx.write(x.serialize({ scrollback: 100 }), r));
+    assert.equal(screenOf(rg), screenOf(rx), "text, scrollback included");
+    assert.deepEqual(rg.cursor, rx.cursor, "cursor");
+    assert.equal(rg.modes.altScreen, rx.modes.altScreen, "screen");
+    assert.deepEqual(diff(rg, rx, 8), [], "cells");
+    for (const v of [g, x, rg, rx]) v.dispose();
+  });
+}
+
+test("scrolling back: viewTop, scroll, scrollTop, scrollBottom follow xterm; output while scrolled keeps the view", { skip: skipX }, async () => {
+  const input = Array.from({ length: 40 }, (_, i) => `row ${i}`).join("\r\n");
+  const { g, x } = await both(20, 6, input);
+  const same = (why) => { assert.equal(g.viewTop, x.viewTop, why + ": viewTop"); assert.equal(g.line(g.viewTop).text(), x.line(x.viewTop).text(), why + ": top row"); };
+  same("start");
+  g.scroll(-5); x.scroll(-5); same("up 5");
+  g.scroll(-1000); x.scroll(-1000); same("past the top");
+  g.scroll(3); x.scroll(3); same("down 3");
+  g.write("\r\nmore"); await new Promise((r) => x.write("\r\nmore", r)); same("output while scrolled back");
+  g.scrollBottom(); x.scrollBottom(); same("bottom");
+  g.scrollTop(); x.scrollTop(); same("top");
+  g.dispose(); x.dispose();
+});
+
+test("linkAt: the OSC 8 URI under a cell, null elsewhere", { skip: skipX }, async () => {
+  const input = "see \x1b]8;;https://example.com/a\x07this link\x1b]8;;\x07 end";
+  const { g, x } = await both(40, 2, input);
+  for (const cx of [0, 4, 8, 12, 14]) assert.equal(g.linkAt(cx, g.baseTop), x.linkAt(cx, x.baseTop), `col ${cx}`);
+  assert.equal(g.linkAt(6, g.baseTop), "https://example.com/a");
+  g.dispose(); x.dispose();
+});
+
+test("pins follow their line like xterm's markers: scrolling, erase, alternate screen", { skip: skipX }, async () => {
+  const { g, x } = await both(20, 5, "a\r\nb\r\nc");
+  const pg = g.pin(1), px = x.pin(1);
+  const same = (why) => assert.equal(pg.row, px.row, why);
+  same("placed");
+  const more = Array.from({ length: 7 }, (_, i) => `\r\nm${i}`).join("");
+  g.write(more); await new Promise((r) => x.write(more, r)); same("after 7 lines scroll it up");
+  assert.ok(pg.row < 0, "scrolled above the screen");
+  g.write("\x1b[?1049h"); await new Promise((r) => x.write("\x1b[?1049h", r)); same("alternate screen: not shown");
+  assert.equal(pg.row, null);
+  g.write("\x1b[?1049l"); await new Promise((r) => x.write("\x1b[?1049l", r)); same("back on the normal screen");
+  assert.equal(pg.alive, true);
+  pg.dispose(); px.dispose(); g.dispose(); x.dispose();
+});

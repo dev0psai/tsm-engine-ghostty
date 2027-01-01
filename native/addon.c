@@ -10,11 +10,29 @@
 // Replies to the program (DSR, DA, …) and title changes happen inside vt_write: they are
 // collected here during the write and handed to JS after it returns (no JS re-entry from
 // the parser). `events` bit 1 = the title changed.
+typedef struct { char *p; size_t n, cap; } Str;
+static void put(Str *s, const char *d, size_t n) {
+  if (s->n + n + 1 > s->cap) { size_t c = (s->n + n + 1) * 2 + 64; char *q = realloc(s->p, c); if (!q) return; s->p = q; s->cap = c; }
+  memcpy(s->p + s->n, d, n); s->n += n;
+}
+
 typedef struct {
   GhosttyTerminal t;
   uint8_t *reply; size_t reply_len, reply_cap;
   // Titles set during the write, each NUL-terminated, in order (a chunk may set several).
   char *titles; size_t titles_len, titles_cap;
+  // Sequences for tsm's hooks, in the order they came: records of
+  // [kind u8][cursor x u16][cursor y u16][len u32][bytes]. kind: 'O' OSC (raw "num;data"), 'A' APC,
+  // 'K' kitty keyboard flags changed (bytes = the new flags). tsm's handlers see the cursor where
+  // the sequence was (pictures are placed at it).
+  uint8_t *seq; size_t seq_len, seq_cap;
+  uint8_t kitty_flags;
+  // An APC being read (it can span writes): its content so far. libghostty handles kitty
+  // graphics APCs itself and does not report them as unknown, so the add-on finds every APC's
+  // bytes with vt_write_until and hands them to tsm raw, as xterm.js does.
+  bool in_apc; uint8_t *apc; size_t apc_len, apc_cap; bool apc_over;
+  // Cell size in pixels for CSI 14/16 t (set by the host).
+  uint32_t cell_w, cell_h;
   // Reading old rows in bulk (the frame-drawing path): a render state with the viewport at the
   // top of the scrollback and overscan below it captures the oldest rows in one pass.
   GhosttyRenderState rs; GhosttyRenderStateRowIterator it; GhosttyRenderStateRowCells cells;
@@ -29,6 +47,66 @@ static void on_write_pty(GhosttyTerminal t, void *ud, const uint8_t *data, size_
   (void)t; Term *x = ud;
   append(&x->reply, &x->reply_len, &x->reply_cap, data, len);
 }
+static void push_seq(Term *x, uint8_t kind, const void *data, size_t len) {
+  uint16_t cx = 0, cy = 0;
+  ghostty_terminal_get(x->t, GHOSTTY_TERMINAL_DATA_CURSOR_X, &cx);
+  ghostty_terminal_get(x->t, GHOSTTY_TERMINAL_DATA_CURSOR_Y, &cy);
+  uint8_t head[9] = { kind, (uint8_t)(cx & 255), (uint8_t)(cx >> 8), (uint8_t)(cy & 255), (uint8_t)(cy >> 8),
+    (uint8_t)(len & 255), (uint8_t)((len >> 8) & 255), (uint8_t)((len >> 16) & 255), (uint8_t)((len >> 24) & 255) };
+  append(&x->seq, &x->seq_len, &x->seq_cap, head, sizeof head);
+  append(&x->seq, &x->seq_len, &x->seq_cap, data, len);
+}
+// OSCs libghostty does not implement (7577, 7578, anything else), raw. APCs: see write_all.
+static void on_unknown(GhosttyTerminal t, void *ud, const GhosttyTerminalUnknownSequence *s) {
+  (void)t; Term *x = ud;
+  if (s->tag == GHOSTTY_TERMINAL_UNKNOWN_SEQUENCE_OSC && !s->value.osc.truncated) push_seq(x, 'O', s->value.osc.content.ptr, s->value.osc.content.len);
+}
+// OSC 7501 (program status): libghostty parses it; tsm's handler takes the raw form, so the
+// report is written back as "7501;state=..:kind=..:app=..:msg=<base64>".
+static void on_status(GhosttyTerminal t, void *ud, const GhosttyTerminalProgramStatus *r) {
+  (void)t; Term *x = ud;
+  static const char *states[] = { "idle", "working", "done", "blocked", "error", "clear" };
+  static const char *kinds[] = { "", "permission", "question", "auth" };
+  static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  Str o = { 0 };
+  put(&o, "7501;state=", 11);
+  const char *st = (unsigned)r->state < 6 ? states[r->state] : "idle"; put(&o, st, strlen(st));
+  if ((unsigned)r->kind < 4 && r->kind) { put(&o, ":kind=", 6); put(&o, kinds[r->kind], strlen(kinds[r->kind])); }
+  if (r->id.len) { put(&o, ":id=", 4); put(&o, (const char *)r->id.ptr, r->id.len); }
+  if (r->app.len) { put(&o, ":app=", 5); put(&o, (const char *)r->app.ptr, r->app.len); }
+  if (r->progress >= 0) { char b[16]; int n = snprintf(b, sizeof b, ":progress=%d", r->progress); put(&o, b, (size_t)n); }
+  if (r->message.len) {
+    put(&o, ":msg=", 5);
+    const uint8_t *m = r->message.ptr; size_t n = r->message.len;
+    for (size_t i = 0; i < n; i += 3) {
+      uint32_t v = (uint32_t)m[i] << 16 | (i + 1 < n ? (uint32_t)m[i + 1] << 8 : 0) | (i + 2 < n ? m[i + 2] : 0);
+      char q[4] = { b64[(v >> 18) & 63], b64[(v >> 12) & 63], i + 1 < n ? b64[(v >> 6) & 63] : '=', i + 2 < n ? b64[v & 63] : '=' };
+      put(&o, q, 4);
+    }
+  }
+  push_seq(x, 'O', o.p, o.n); free(o.p);
+}
+// OSC 7 (pwd): tsm's handler takes the URL.
+static void on_pwd(GhosttyTerminal t, void *ud) {
+  Term *x = ud; GhosttyString s = { 0 };
+  if (ghostty_terminal_get(t, GHOSTTY_TERMINAL_DATA_PWD, &s) != GHOSTTY_SUCCESS) return;
+  Str o = { 0 }; put(&o, "7;", 2); if (s.len) put(&o, (const char *)s.ptr, s.len);
+  push_seq(x, 'O', o.p, o.n); free(o.p);
+}
+// OSC 9;4 (progress): back to "9;4;<state>[;<pct>]".
+static void on_progress(GhosttyTerminal t, void *ud, const GhosttyTerminalProgressReport *r) {
+  (void)t; Term *x = ud; char b[32];
+  int n = r->progress >= 0 ? snprintf(b, sizeof b, "9;4;%d;%d", (int)r->state, r->progress) : snprintf(b, sizeof b, "9;4;%d", (int)r->state);
+  push_seq(x, 'O', b, (size_t)n);
+}
+// CSI 14/16/18/19 t: the host's cell size.
+static bool on_size(GhosttyTerminal t, void *ud, GhosttySizeReportSize *o) {
+  Term *x = ud; uint16_t c = 0, r = 0;
+  ghostty_terminal_get(t, GHOSTTY_TERMINAL_DATA_COLS, &c); ghostty_terminal_get(t, GHOSTTY_TERMINAL_DATA_ROWS, &r);
+  o->columns = c; o->rows = r; o->cell_width = x->cell_w ? x->cell_w : 9; o->cell_height = x->cell_h ? x->cell_h : 18;
+  return true;
+}
+
 static void on_title(GhosttyTerminal t, void *ud) {
   Term *x = ud; GhosttyString str = { 0 };
   if (ghostty_terminal_get(t, GHOSTTY_TERMINAL_DATA_TITLE, &str) != GHOSTTY_SUCCESS) str.len = 0;
@@ -45,7 +123,7 @@ static void term_free(napi_env env, void *data, void *hint) {
   if (x->it) ghostty_render_state_row_iterator_free(x->it);
   if (x->rs) ghostty_render_state_free(x->rs);
   if (x->t) ghostty_terminal_free(x->t);
-  free(x->reply); free(x->titles); free(x);
+  free(x->reply); free(x->titles); free(x->seq); free(x->apc); free(x);
 }
 
 static Term *this_term(napi_env env, napi_callback_info info, size_t *argc, napi_value *argv) {
@@ -59,6 +137,37 @@ static uint32_t arg_u32(napi_env env, napi_value v, uint32_t dflt) {
   uint32_t n; return napi_get_value_uint32(env, v, &n) == napi_ok ? n : dflt;
 }
 
+#define APC_MAX (64u << 20)
+// Write all of data, stopping at each APC's start and end to copy its content for tsm's APC
+// hook (kitty graphics). The terminal ends up exactly as after one vt_write of all of it.
+static void write_all(Term *x, const uint8_t *d, size_t n) {
+  const uint32_t want = GHOSTTY_TERMINAL_BOUNDARY_APC_START | GHOSTTY_TERMINAL_BOUNDARY_APC_END;
+  GhosttyTerminalWriteStop st = GHOSTTY_INIT_SIZED(GhosttyTerminalWriteStop);
+  while (n) {
+    GhosttyResult r = ghostty_terminal_vt_write_until(x->t, d, n, want, &st);
+    size_t used = st.consumed ? st.consumed : n;
+    if (r != GHOSTTY_SUCCESS && r != GHOSTTY_NO_VALUE) { ghostty_terminal_vt_write(x->t, d, n); return; }
+    bool ended = r == GHOSTTY_SUCCESS && (st.reached & GHOSTTY_TERMINAL_BOUNDARY_APC_END);
+    bool started = r == GHOSTTY_SUCCESS && (st.reached & GHOSTTY_TERMINAL_BOUNDARY_APC_START);
+    if (x->in_apc) {
+      // Content up to (not including) the byte that ended it: ESC of ST, 0x9C, CAN, …
+      size_t take = ended ? used - 1 : used;
+      if (!x->apc_over && x->apc_len + take <= APC_MAX) append(&x->apc, &x->apc_len, &x->apc_cap, d, take);
+      else x->apc_over = true;
+      if (ended) {
+        // Only a properly terminated APC (ST) counts: CAN/SUB/aborted ones are discarded by the
+        // terminal too. Strings over APC_MAX are dropped (tsm drops pictures over ~9 MB anyway).
+        bool ok = st.end == GHOSTTY_TERMINAL_STRING_END_ST_ESC || st.end == GHOSTTY_TERMINAL_STRING_END_ST_C1;
+        if (ok && !x->apc_over) push_seq(x, 'A', x->apc, x->apc_len);
+        x->in_apc = false; x->apc_len = 0; x->apc_over = false;
+      }
+    }
+    // SOS ('X') and PM ('^') report APC boundaries too: only APC ('_' or 0x9F) is collected.
+    if (started && (st.byte == '_' || st.byte == 0x9F)) { x->in_apc = true; x->apc_len = 0; x->apc_over = false; }
+    d += used; n -= used;
+  }
+}
+
 // write(buffer | string)
 static napi_value m_write(napi_env env, napi_callback_info info) {
   size_t argc = 1; napi_value argv[1];
@@ -66,12 +175,12 @@ static napi_value m_write(napi_env env, napi_callback_info info) {
   bool isbuf = false; napi_is_buffer(env, argv[0], &isbuf);
   if (isbuf) {
     void *data; size_t len; CHECK(napi_get_buffer_info(env, argv[0], &data, &len));
-    ghostty_terminal_vt_write(x->t, (const uint8_t *)data, len);
+    write_all(x, (const uint8_t *)data, len);
   } else {
     size_t len; CHECK(napi_get_value_string_utf8(env, argv[0], NULL, 0, &len));
     char *s = malloc(len + 1); if (!s) { napi_throw_error(env, NULL, "out of memory"); return NULL; }
     napi_get_value_string_utf8(env, argv[0], s, len + 1, &len);
-    ghostty_terminal_vt_write(x->t, (const uint8_t *)s, len);
+    write_all(x, (const uint8_t *)s, len);
     free(s);
   }
   return NULL;
@@ -282,9 +391,17 @@ static napi_value m_trim_handed(napi_env env, napi_callback_info info) {
   napi_create_double(env, (double)gone, &v); return v;
 }
 
+// Kitty keyboard flags after a write: libghostty implements the protocol (it answers CSI ? u);
+// a change is queued as a 'K' record so tsm's CSI u handlers can track the flags as before.
+static void check_kitty(Term *x) {
+  uint8_t f = 0; ghostty_terminal_get(x->t, GHOSTTY_TERMINAL_DATA_KITTY_KEYBOARD_FLAGS, &f);
+  if (f != x->kitty_flags) { x->kitty_flags = f; push_seq(x, 'K', &f, 1); }
+}
+
 // drain() -> { reply: Buffer | null, titles: [string] }: what the last writes produced.
 static napi_value m_drain(napi_env env, napi_callback_info info) {
   size_t argc = 0; Term *x = this_term(env, info, &argc, NULL); if (!x) return NULL;
+  check_kitty(x);
   napi_value o, v; napi_create_object(env, &o);
   if (x->reply_len) { void *d; napi_create_buffer_copy(env, x->reply_len, x->reply, &d, &v); x->reply_len = 0; }
   else napi_get_null(env, &v);
@@ -294,6 +411,9 @@ static napi_value m_drain(napi_env env, napi_callback_info info) {
   for (size_t p = 0; p < x->titles_len; ) { size_t n = strlen(x->titles + p); napi_create_string_utf8(env, x->titles + p, n, &v); napi_set_element(env, arr, i++, v); p += n + 1; }
   x->titles_len = 0;
   napi_set_named_property(env, o, "titles", arr);
+  // seq: the queued hook records as one Buffer (parsed in JS), or null.
+  if (x->seq_len) { void *d; napi_create_buffer_copy(env, x->seq_len, x->seq, &d, &v); x->seq_len = 0; } else napi_get_null(env, &v);
+  napi_set_named_property(env, o, "seq", v);
   return o;
 }
 
@@ -327,7 +447,7 @@ static napi_value m_modes(napi_env env, napi_callback_info info) {
 // rowSgr(y) -> string: whole-buffer row y as tsm's History stores it (src/vt.mjs rowToSgr):
 // trailing never-written cells dropped, "\x1b[0<sgr>m" when the style changes, "\x1b[0m" at the
 // end if any style was open. Built in C in one pass (no cell objects in JS).
-typedef struct { char *p; size_t n, cap; } Str;
+
 
 // Fast cell decoding. A GhosttyCell is a packed u64 whose layout libghostty publishes in
 // ghostty_type_json() but does not freeze. At load, the layout below is checked against the
@@ -361,10 +481,6 @@ static void check_layout(GhosttyTerminal t) {
   ghostty_terminal_free(p);
   (void)t;
   fast_cells = ok;
-}
-static void put(Str *s, const char *d, size_t n) {
-  if (s->n + n + 1 > s->cap) { size_t c = (s->n + n + 1) * 2 + 64; char *q = realloc(s->p, c); if (!q) return; s->p = q; s->cap = c; }
-  memcpy(s->p + s->n, d, n); s->n += n;
 }
 static void put_colour(Str *s, int32_t c, int ext, int base, int bright) {
   char b[32]; int k = 0;
@@ -449,6 +565,18 @@ static napi_value m_row_wrapped(napi_env env, napi_callback_info info) {
   napi_value v; napi_get_boolean(env, w, &v); return v;
 }
 
+// Viewport row 0 as a whole-buffer row, and whether the viewport follows the output.
+static size_t view_row(Term *x) {
+  GhosttyPoint pt = { .tag = GHOSTTY_POINT_TAG_VIEWPORT, .value = { .coordinate = { .x = 0, .y = 0 } } };
+  GhosttyGridRef ref; GhosttyPointCoordinate at = { 0 };
+  if (ghostty_terminal_grid_ref(x->t, pt, &ref) == GHOSTTY_SUCCESS && ghostty_terminal_point_from_grid_ref(x->t, &ref, GHOSTTY_POINT_TAG_SCREEN, &at) == GHOSTTY_SUCCESS) return at.y;
+  return 0;
+}
+static bool view_at_bottom(Term *x) {
+  size_t sb = 0; ghostty_terminal_get(x->t, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, &sb);
+  return view_row(x) >= sb;
+}
+
 // spill(count, from) -> [{ sgr, wrapped }] for whole-buffer rows from .. count - 1, as tsm's
 // History stores them (same format as rowSgr). One render-state update per call reads them all.
 static napi_value m_spill(napi_env env, napi_callback_info info) {
@@ -471,6 +599,8 @@ static napi_value m_spill(napi_env env, napi_callback_info info) {
   if (!want) return res;
   if (!x->rs) { ghostty_render_state_new(NULL, &x->rs); ghostty_render_state_row_iterator_new(NULL, &x->it); ghostty_render_state_row_cells_new(NULL, &x->cells); }
   uint16_t rows = 0; ghostty_terminal_get(x->t, GHOSTTY_TERMINAL_DATA_ROWS, &rows);
+  // The reader moves the viewport; remember where it was (a user may be scrolled back).
+  size_t saved_row = view_row(x); bool saved_bottom = view_at_bottom(x);
   // Viewport at the top of the scrollback, overscan below it: rows 0 .. rows + below.
   GhosttyTerminalScrollViewport top = { .tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW, .value = { .row = from } };
   ghostty_terminal_scroll_viewport(x->t, top);
@@ -562,10 +692,117 @@ static napi_value m_spill(napi_env env, napi_callback_info info) {
     wraps[done++] = wrapped ? 1 : 0;
   }
   free(cs); free(txt.p); free(out.p); free(cur.p);
-  // back to following the output
-  GhosttyTerminalScrollViewport bottom = { .tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM };
-  ghostty_terminal_scroll_viewport(x->t, bottom);
+  // Back where the view was: following the output, or the row a scrolled-back user was on.
+  GhosttyTerminalScrollViewport back = { .tag = saved_bottom ? GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM : GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW, .value = { .row = saved_row } };
+  ghostty_terminal_scroll_viewport(x->t, back);
   return res;
+}
+
+// normalScreen() -> a second terminal object holding a copy of this one, switched to the normal
+// screen, or null. libghostty only reads the active screen; while a full-screen program is on the
+// alternate one, serialize needs the normal screen under it. The copy goes through the snapshot
+// format, so this terminal is not touched. null when the copy fails (e.g. mid-sequence).
+static napi_value wrap_terminal(napi_env env, Term *x);
+static napi_value m_normal_screen(napi_env env, napi_callback_info info) {
+  size_t argc = 0; Term *x = this_term(env, info, &argc, NULL); if (!x) return NULL;
+  napi_value nul; napi_get_null(env, &nul);
+  uint8_t *buf = NULL; size_t len = 0;
+  if (ghostty_snapshot_encode_alloc(x->t, NULL, &buf, &len) != GHOSTTY_SUCCESS) return nul;
+  GhosttySnapshotDecoder d = NULL; GhosttyTerminal copy = NULL;
+  if (ghostty_snapshot_decoder_new_buf(NULL, &d, buf, len) == GHOSTTY_SUCCESS) {
+    if (ghostty_snapshot_decoder_decode(d, &copy) != GHOSTTY_SUCCESS) copy = NULL;
+    ghostty_snapshot_decoder_free(d);
+  }
+  ghostty_free(NULL, buf, len);
+  if (!copy) return nul;
+  ghostty_terminal_vt_write(copy, (const uint8_t *)"\x1b[?1049l", 8);
+  Term *y = calloc(1, sizeof(Term)); if (!y) { ghostty_terminal_free(copy); return nul; }
+  y->t = copy;
+  return wrap_terminal(env, y);
+}
+
+// scrollView(delta | null to bottom) and viewTop: libghostty's viewport, for scrolling back.
+static napi_value m_scroll_view(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1];
+  Term *x = this_term(env, info, &argc, argv); if (!x) return NULL;
+  napi_valuetype ty = napi_undefined; if (argc) napi_typeof(env, argv[0], &ty);
+  GhosttyTerminalScrollViewport b;
+  if (ty == napi_number) { double d = 0; napi_get_value_double(env, argv[0], &d); b.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA; b.value.delta = (intptr_t)d; }
+  else if (ty == napi_string) { char k[8] = { 0 }; size_t n; napi_get_value_string_utf8(env, argv[0], k, sizeof k, &n); b.tag = k[0] == 't' ? GHOSTTY_TERMINAL_SCROLL_VIEWPORT_TOP : GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM; }
+  else b.tag = GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM;
+  ghostty_terminal_scroll_viewport(x->t, b);
+  return NULL;
+}
+static napi_value m_view_top(napi_env env, napi_callback_info info) {
+  size_t argc = 0; Term *x = this_term(env, info, &argc, NULL); if (!x) return NULL;
+  // Row 0 of the viewport, as a whole-buffer row.
+  GhosttyPoint pt = { .tag = GHOSTTY_POINT_TAG_VIEWPORT, .value = { .coordinate = { .x = 0, .y = 0 } } };
+  GhosttyGridRef ref; GhosttyPointCoordinate at = { 0 }; double y = 0;
+  if (ghostty_terminal_grid_ref(x->t, pt, &ref) == GHOSTTY_SUCCESS && ghostty_terminal_point_from_grid_ref(x->t, &ref, GHOSTTY_POINT_TAG_SCREEN, &at) == GHOSTTY_SUCCESS) y = at.y;
+  napi_value v; napi_create_double(env, y, &v); return v;
+}
+
+// linkAt(x, y) -> OSC 8 URI at whole-buffer cell (x, y), or null.
+static napi_value m_link_at(napi_env env, napi_callback_info info) {
+  size_t argc = 2; napi_value argv[2];
+  Term *x = this_term(env, info, &argc, argv); if (!x) return NULL;
+  uint32_t cx = arg_u32(env, argv[0], 0), cy = arg_u32(env, argv[1], 0);
+  GhosttyPoint pt = { .tag = GHOSTTY_POINT_TAG_SCREEN, .value = { .coordinate = { .x = (uint16_t)cx, .y = cy } } };
+  GhosttyGridRef ref; napi_value v;
+  if (ghostty_terminal_grid_ref(x->t, pt, &ref) != GHOSTTY_SUCCESS) { napi_get_null(env, &v); return v; }
+  char buf[4096]; size_t n = 0;
+  if (ghostty_grid_ref_hyperlink_uri(&ref, (uint8_t *)buf, sizeof buf, &n) != GHOSTTY_SUCCESS || !n) { napi_get_null(env, &v); return v; }
+  napi_create_string_utf8(env, buf, n < sizeof buf ? n : sizeof buf, &v); return v;
+}
+
+// Pins: a tracked reference on a screen row that follows scrolling, reflow and pruning
+// (libghostty's tracked grid refs). tsm pins pictures to the text line they were drawn on.
+typedef struct { GhosttyTrackedGridRef ref; bool alt; Term *x; } Pin;
+static void pin_finalize(napi_env env, void *data, void *hint) { (void)env; (void)hint; Pin *p = data; if (p->ref) ghostty_tracked_grid_ref_free(p->ref); free(p); }
+// pinNew(y) -> handle for active-screen row y, or null.
+static napi_value m_pin_new(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1];
+  Term *x = this_term(env, info, &argc, argv); if (!x) return NULL;
+  uint32_t y = arg_u32(env, argv[0], 0);
+  Pin *p = calloc(1, sizeof(Pin)); napi_value v;
+  GhosttyPoint pt = { .tag = GHOSTTY_POINT_TAG_ACTIVE, .value = { .coordinate = { .x = 0, .y = y } } };
+  if (!p || ghostty_terminal_grid_ref_track(x->t, pt, &p->ref) != GHOSTTY_SUCCESS) { free(p); napi_get_null(env, &v); return v; }
+  GhosttyTerminalScreen scr = GHOSTTY_TERMINAL_SCREEN_PRIMARY; ghostty_terminal_get(x->t, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &scr);
+  p->alt = scr == GHOSTTY_TERMINAL_SCREEN_ALTERNATE; p->x = x;
+  napi_create_external(env, p, pin_finalize, NULL, &v);
+  return v;
+}
+// pinRow(handle) -> screen row now (negative = scrolled up into history), or null once its line
+// is gone or the other screen is active.
+static napi_value m_pin_row(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1], v;
+  Term *x = this_term(env, info, &argc, argv); if (!x) return NULL;
+  Pin *p = NULL; napi_get_value_external(env, argv[0], (void **)&p);
+  GhosttyTerminalScreen scr = GHOSTTY_TERMINAL_SCREEN_PRIMARY; ghostty_terminal_get(x->t, GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN, &scr);
+  GhosttyPointCoordinate at = { 0 };
+  if (!p || !p->ref || (scr == GHOSTTY_TERMINAL_SCREEN_ALTERNATE) != p->alt || !ghostty_tracked_grid_ref_has_value(p->ref)
+      || ghostty_tracked_grid_ref_point(p->ref, GHOSTTY_POINT_TAG_SCREEN, &at) != GHOSTTY_SUCCESS) { napi_get_null(env, &v); return v; }
+  size_t sb = 0; ghostty_terminal_get(x->t, GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS, &sb);
+  napi_create_double(env, (double)at.y - (double)sb, &v); return v;
+}
+static napi_value m_pin_alive(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1], v; napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  Pin *p = NULL; napi_get_value_external(env, argv[0], (void **)&p);
+  napi_get_boolean(env, p && p->ref && ghostty_tracked_grid_ref_has_value(p->ref), &v); return v;
+}
+static napi_value m_pin_free(napi_env env, napi_callback_info info) {
+  size_t argc = 1; napi_value argv[1]; napi_get_cb_info(env, info, &argc, argv, NULL, NULL);
+  Pin *p = NULL; napi_get_value_external(env, argv[0], (void **)&p);
+  if (p && p->ref) { ghostty_tracked_grid_ref_free(p->ref); p->ref = NULL; }
+  return NULL;
+}
+
+// setCellSize(w, h): pixels per cell, for CSI 14/16 t answers.
+static napi_value m_cell_size(napi_env env, napi_callback_info info) {
+  size_t argc = 2; napi_value argv[2];
+  Term *x = this_term(env, info, &argc, argv); if (!x) return NULL;
+  x->cell_w = arg_u32(env, argv[0], 9); x->cell_h = arg_u32(env, argv[1], 18);
+  return NULL;
 }
 
 // terminal(cols, rows, scrollbackLines) -> object
@@ -581,6 +818,22 @@ static napi_value m_terminal(napi_env env, napi_callback_info info) {
   ghostty_terminal_set(x->t, GHOSTTY_TERMINAL_OPT_USERDATA, x);
   ghostty_terminal_set(x->t, GHOSTTY_TERMINAL_OPT_WRITE_PTY, (const void *)on_write_pty);
   ghostty_terminal_set(x->t, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, (const void *)on_title);
+  { size_t maxb = 64 << 20; ghostty_terminal_set(x->t, GHOSTTY_TERMINAL_OPT_UNKNOWN_MAX_BYTES, &maxb); }
+  ghostty_terminal_set(x->t, GHOSTTY_TERMINAL_OPT_UNKNOWN_SEQUENCE, (const void *)on_unknown);
+  ghostty_terminal_set(x->t, GHOSTTY_TERMINAL_OPT_PROGRAM_STATUS, (const void *)on_status);
+  ghostty_terminal_set(x->t, GHOSTTY_TERMINAL_OPT_PWD_CHANGED, (const void *)on_pwd);
+  ghostty_terminal_set(x->t, GHOSTTY_TERMINAL_OPT_PROGRESS_REPORT, (const void *)on_progress);
+  // CSI 14/16/18/19 t: libghostty asks on_size. tsm answers 14 and 16 itself (from the attached
+  // terminal's cell size, through its CSI t hook); index.mjs drops libghostty's answer for those
+  // and keeps 18/19 (size in cells), which tsm leaves to the engine, as with xterm.
+  ghostty_terminal_set(x->t, GHOSTTY_TERMINAL_OPT_SIZE, (const void *)on_size);
+  // Kitty graphics: tsm handles pictures itself (its own placements, sent to the window):
+  // storage 0 turns libghostty's off, so every kitty APC reaches on_unknown untouched.
+  { uint64_t zero = 0; ghostty_terminal_set(x->t, GHOSTTY_TERMINAL_OPT_KITTY_IMAGE_STORAGE_LIMIT, &zero); }
+  return wrap_terminal(env, x);
+}
+// The JS object around a terminal, with all its methods.
+static napi_value wrap_terminal(napi_env env, Term *x) {
   napi_value o; napi_create_object(env, &o);
   CHECK(napi_wrap(env, o, x, term_free, NULL, NULL));
   napi_property_descriptor props[] = {
@@ -596,6 +849,15 @@ static napi_value m_terminal(napi_env env, napi_callback_info info) {
     { "rowSgr", NULL, m_row_sgr, NULL, NULL, NULL, napi_default, NULL },
     { "rowWrapped", NULL, m_row_wrapped, NULL, NULL, NULL, napi_default, NULL },
     { "spill", NULL, m_spill, NULL, NULL, NULL, napi_default, NULL },
+    { "normalScreen", NULL, m_normal_screen, NULL, NULL, NULL, napi_default, NULL },
+    { "scrollView", NULL, m_scroll_view, NULL, NULL, NULL, napi_default, NULL },
+    { "viewTop", NULL, m_view_top, NULL, NULL, NULL, napi_default, NULL },
+    { "linkAt", NULL, m_link_at, NULL, NULL, NULL, napi_default, NULL },
+    { "setCellSize", NULL, m_cell_size, NULL, NULL, NULL, napi_default, NULL },
+    { "pinNew", NULL, m_pin_new, NULL, NULL, NULL, napi_default, NULL },
+    { "pinRow", NULL, m_pin_row, NULL, NULL, NULL, napi_default, NULL },
+    { "pinAlive", NULL, m_pin_alive, NULL, NULL, NULL, napi_default, NULL },
+    { "pinFree", NULL, m_pin_free, NULL, NULL, NULL, napi_default, NULL },
     { "modes", NULL, m_modes, NULL, NULL, NULL, napi_default, NULL },
   };
   napi_define_properties(env, o, sizeof props / sizeof props[0], props);
