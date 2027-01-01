@@ -12,6 +12,8 @@ import { createVT } from "../index.mjs";
 const candidates = [process.env.TSM_SRC, join(homedir(), "git/tsm"), "/opt/homebrew/opt/tsm/libexec/lib/node_modules/tsm"].filter(Boolean);
 const tsmRoot = candidates.find((d) => existsSync(join(d, "src/vt-xterm.mjs")));
 const xterm = tsmRoot ? await import(pathToFileURL(join(tsmRoot, "src/vt-xterm.mjs")).href) : null;
+// CI sets this: a missing reference must fail, not quietly skip every parity test.
+if (process.env.TSM_REQUIRE_PARITY === "1" && !xterm) throw new Error(`parity reference not found (TSM_SRC=${process.env.TSM_SRC})`);
 
 /** Both engines fed the same input; resolves when xterm (async parser) is done. */
 async function both(cols, rows, input) {

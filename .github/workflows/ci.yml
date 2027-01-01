@@ -15,4 +15,10 @@ jobs:
           node-version: 24
       - run: node scripts/vendor.mjs
       - run: npx --yes node-gyp@10 rebuild
+      # tsm (public) for the parity tests: its xterm.js engine and History are the reference.
+      - uses: actions/checkout@v7
+        with: { repository: dev0psai/tsm, path: tsm }
+      - run: npm ci --ignore-scripts
+        working-directory: tsm
       - run: npm test
+        env: { TSM_SRC: "${{ github.workspace }}/tsm", TSM_REQUIRE_PARITY: "1" }
