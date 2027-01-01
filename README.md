@@ -8,9 +8,8 @@ for machines where agents print a lot of output fast: libghostty-vt parses a ter
 far faster than xterm.js, so a big burst (a long log, a large file dumped to the terminal)
 goes through at the pty's speed instead of the emulator's.
 
-> **Status: complete, not released yet.** The whole engine interface is implemented and tsm's own
-> test suite runs on it. Until the first release, `tsm engine install ghostty` fails with a
-> download error, and tsm keeps running on xterm.js.
+> **Status: first release (0.1.0), optional.** The whole engine interface is implemented and tsm's
+> own test suite runs on it. xterm.js stays tsm's default.
 
 ## Use
 
@@ -56,7 +55,12 @@ npm test            # parity tests against xterm.js
 | scrolled-off rows into tsm's compact history | done, same rows as xterm.js under stress; 71 MB/s vs 41 for xterm.js on a 50 MB burst |
 | OSC, CSI and APC hooks (agent status, resume, folder, progress, kitty keyboard, kitty graphics) | done, same data, order and cursor as xterm.js (tests) |
 | serialize, scrolling back, links (OSC 8), pins for pictures | done, same as xterm.js (tests) |
-| prebuilt releases: macOS (arm64, x64), Linux, Windows | to do |
+| prebuilt releases: macOS (arm64, x64), Linux (x64, arm64), Windows (x64) | done |
+
+Measured on an M1 Max, tsm 0.5.92, against xterm.js: a 50 MB burst through a tsm pane runs at
+35 MB/s instead of 28 (engine and history alone: 71 against 41). With 10 streaming panes the server
+uses about 1.5% of a core instead of 2.6%; the window showing them uses slightly more (about 8.1%
+against 7.2%), because reading rows out of the native library costs more than from xterm.js.
 
 ## Differences from xterm.js
 
