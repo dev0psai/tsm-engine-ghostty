@@ -48,7 +48,9 @@ if (process.platform === "linux") {
   writeFileSync(join(vendor, depsFile), deps);
   if (spawnSync("tar", ["-xf", join(vendor, depsFile), "-C", vendor], { stdio: "inherit" }).status !== 0) throw new Error("unpack deps failed");
   const cache = join(vendor, ".zig-cache-empty"); mkdirSync(cache, { recursive: true });
-  const z = spawnSync(process.env.ZIG || "zig", ["build", "--prefix", vendor, "--system", join(vendor, `libghostty-vt-${GVT_VERSION}-deps`), "-Doptimize=ReleaseFast", "-Dcpu=baseline"], { cwd: src, stdio: "inherit", env: { ...process.env, ZIG_GLOBAL_CACHE_DIR: cache } });
+  // GIT_CEILING_DIRECTORIES: its build reads the git tag of the repository around it and stops when
+  // that is not its own version. On a release tag of this add-on it found ours (v0.1.0).
+  const z = spawnSync(process.env.ZIG || "zig", ["build", "--prefix", vendor, "--system", join(vendor, `libghostty-vt-${GVT_VERSION}-deps`), "-Doptimize=ReleaseFast", "-Dcpu=baseline"], { cwd: src, stdio: "inherit", env: { ...process.env, ZIG_GLOBAL_CACHE_DIR: cache, GIT_CEILING_DIRECTORIES: vendor } });
   if (z.status !== 0) throw new Error("zig build failed (needs the Zig version in build.zig.zon)");
 }
 console.log(`libghostty-vt ${GVT_VERSION} in ${vendor}`);
